@@ -1923,14 +1923,20 @@ bool InputDispatcher::flushSensor(int deviceId, InputDeviceSensorType sensorType
     }
     { // acquire lock
         std::scoped_lock _l(mLock);
-
-        for (auto it = mInboundQueue.begin(); it != mInboundQueue.end(); it++) {
-            std::shared_ptr<const EventEntry> entry = *it;
-            if (entry->type == EventEntry::Type::SENSOR) {
-                it = mInboundQueue.erase(it);
-                releaseInboundEventLocked(entry);
-            }
-        }
+        std::erase_if(mInboundQueue,
+                      [this, deviceId, sensorType](const std::shared_ptr<const EventEntry>& entry)
+                              REQUIRES(mLock) {
+                                  if (entry->type != EventEntry::Type::SENSOR) {
+                                      return false;
+                                  }
+                                  const auto& sensorEntry = static_cast<const SensorEntry&>(*entry);
+                                  if (sensorEntry.deviceId != deviceId ||
+                                      sensorEntry.sensorType != sensorType) {
+                                      return false;
+                                  }
+                                  releaseInboundEventLocked(entry);
+                                  return true;
+                              });
     }
     return true;
 }
@@ -5123,6 +5129,12 @@ bool InputDispatcher::canWindowReceiveMotionLocked(const sp<WindowInfoHandle>& w
                                                    const MotionEntry& motionEntry) const {
     const WindowInfo& info = *window->getInfo();
 
+    if (info.touchOcclusionMode == TouchOcclusionMode::USE_OPACITY && info.alpha < 0.5f) {
+        LOG(INFO) << "Not sending motion to " << window->getName() << ", window opacity="
+            << info.alpha << " is below the threshold";
+        return false;
+    }
+
     // Skip spy window targets that are not valid for targeted injection.
     if (const auto err = verifyTargetedInjection(window, motionEntry); err) {
         return false;
@@ -5200,18 +5212,6 @@ void InputDispatcher::updateWindowHandlesForDisplayLocked(
     std::vector<sp<WindowInfoHandle>> newHandles;
     for (const sp<WindowInfoHandle>& handle : windowInfoHandles) {
         const WindowInfo* info = handle->getInfo();
-        if (getConnectionLocked(handle->getToken()) == nullptr) {
-            const bool noInputChannel =
-                    info->inputConfig.test(WindowInfo::InputConfig::NO_INPUT_CHANNEL);
-            const bool canReceiveInput =
-                    !info->inputConfig.test(WindowInfo::InputConfig::NOT_TOUCHABLE) ||
-                    !info->inputConfig.test(WindowInfo::InputConfig::NOT_FOCUSABLE);
-            if (canReceiveInput && !noInputChannel) {
-                ALOGV("Window handle %s has no registered input channel",
-                      handle->getName().c_str());
-                continue;
-            }
-        }
 
         if (info->displayId != displayId) {
             ALOGE("Window %s updated by wrong display %d, should belong to display %d",
